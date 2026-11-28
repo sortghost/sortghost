@@ -1,0 +1,76 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  jvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - run: ./mvnw -B -ntp clean verify
+      - name: Scan the source tree for secrets
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          cache: 'false'
+          scan-type: fs
+          scan-ref: .
+          skip-dirs: .git,cli/target,imap/target
+          scanners: secret
+          exit-code: '1'
+      - name: Scan the resolved dependency SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: 'true'
+          cache: 'false'
+          scan-type: sbom
+          scan-ref: cli/target/sortghost.json
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1
+        with:
+          distribution: graalvm-community
+          java-version: '25'
+          cache: maven
+      - name: Build and verify both packaged runtimes
+        run: ./mvnw -B -ntp -Pnative clean verify
+        env:
+          # The pinned Dovecot 2.3 fixture is Linux AMD64 only; loopback TLS runs on both.
+          SORTGHOST_TEST_DOVECOT: ${{ runner.arch == 'X64' && '1' || '0' }}
+      - name: Check the native Linux artifact architecture
+        run: |
+          artifact=$(file cli/target/sortghost)
+          echo "$artifact"
+          case "$(uname -m)" in
+            x86_64) grep -Eq 'ELF .*x86-64' <<< "$artifact" ;;
+            aarch64) grep -Eq 'ELF .*ARM aarch64' <<< "$artifact" ;;
+            *) exit 1 ;;
+          esac
+          sha256sum cli/target/sortghost cli/target/sortghost.jar
